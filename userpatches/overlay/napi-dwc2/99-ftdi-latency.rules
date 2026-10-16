@@ -1,0 +1,2 @@
+# mbusgw-t2r: FTDI USB latency 16 ms -> 1 ms, else MODBUS RTU replies arrive split
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"

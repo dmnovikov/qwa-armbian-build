@@ -1,0 +1,154 @@
+From: Dmitry Novikov <dmnovikov.uz@gmail.com>
+Subject: [PATCH] usb: core: napi-dwc2 debug: keep URB submit/giveback history
+
+NAPI-C with FT4232H on dwc2 hits "refcount_t: addition on 0; use-after-free"
+in usb_get_urb() from usb_serial_generic_read_bulk_callback() after 1-10 h
+of load (6.6, 6.18, 7.3-rc7). The trace shows the victim, not the culprit.
+
+Keep the last 6 submit/giveback events of every URB with the caller stack.
+Print the history when:
+- an URB is freed while in flight (the URB is leaked, not freed);
+- an URB is given back while not in flight;
+- an URB is submitted or completed with a zero refcount.
+
+Debug only. Not for production images.
+---
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -1665,6 +1665,21 @@
+ 	int error_count;		/* (return) number of ISO errors */
+ 	void *context;			/* (in) context for completion */
+ 	usb_complete_t complete;	/* (in) completion routine */
++#define NAPI_URB_HIST	6
++#define NAPI_URB_STACK	12
++	/* napi-dwc2 debug: last submits and givebacks of this URB */
++	struct napi_urb_event {
++		u64 ts;
++		unsigned long stack[NAPI_URB_STACK];
++		unsigned int nr;
++		int status;
++		int kref;
++		int use_count;
++		char what;	/* 'S' submit, 's' submit failed, 'G' giveback, 'C' complete */
++		u8 cpu;
++	} napi_hist[NAPI_URB_HIST];
++	unsigned int napi_hist_idx;
++	atomic_t napi_reported;
+ 	struct usb_iso_packet_descriptor iso_frame_desc[];
+ 					/* (in) ISO ONLY */
+ };
+--- a/drivers/usb/core/hcd.c
++++ b/drivers/usb/core/hcd.c
+@@ -41,6 +41,50 @@
+ #include "usb.h"
+ #include "phy.h"
+ 
++#include <linux/stacktrace.h>
++
++/*
++ * napi-dwc2 debug: keep the last NAPI_URB_HIST submit/giveback events of every URB with the
++ * caller stack. When an URB is given back while not in flight, or submitted with a zero
++ * reference count, print its history: it shows who released the URB, not only who hit it.
++ */
++static void napi_urb_event(struct urb *urb, char what, int status)
++{
++	struct napi_urb_event *e = &urb->napi_hist[urb->napi_hist_idx++ % NAPI_URB_HIST];
++
++	e->ts = ktime_get_ns();
++	e->what = what;
++	e->status = status;
++	e->kref = kref_read(&urb->kref);
++	e->use_count = atomic_read(&urb->use_count);
++	e->cpu = raw_smp_processor_id();
++	e->nr = stack_trace_save(e->stack, NAPI_URB_STACK, 2);
++}
++
++void napi_urb_report(struct urb *urb, const char *why)
++{
++	unsigned int i;
++
++	if (atomic_xchg(&urb->napi_reported, 1))
++		return;
++	pr_err("napi-dwc2: %s: urb %px dev %s ep %d-%s len %u kref %u use_count %d unlinked %d now %llu\n",
++	       why, urb, urb->dev ? dev_name(&urb->dev->dev) : "-",
++	       usb_pipeendpoint(urb->pipe), usb_pipein(urb->pipe) ? "in" : "out",
++	       urb->transfer_buffer_length, kref_read(&urb->kref),
++	       atomic_read(&urb->use_count), urb->unlinked, ktime_get_ns());
++	for (i = 0; i < NAPI_URB_HIST; i++) {
++		struct napi_urb_event *e = &urb->napi_hist[(urb->napi_hist_idx + i) % NAPI_URB_HIST];
++
++		if (!e->what)
++			continue;
++		pr_err("napi-dwc2: event %c at %llu cpu %u status %d kref %d use_count %d\n",
++		       e->what, e->ts, e->cpu, e->status, e->kref, e->use_count);
++		stack_trace_print(e->stack, e->nr, 4);
++	}
++	pr_err("napi-dwc2: current stack:\n");
++	dump_stack();
++}
++
+ 
+ /*-------------------------------------------------------------------------*/
+ 
+@@ -1525,8 +1569,11 @@
+ 	 * (which will control it).  HCD guarantees that it either returns
+ 	 * an error or calls giveback(), but not both.
+ 	 */
++	if (unlikely(kref_read(&urb->kref) == 0))
++		napi_urb_report(urb, "submit of URB with zero refcount");
+ 	usb_get_urb(urb);
+ 	atomic_inc(&urb->use_count);
++	napi_urb_event(urb, 'S', 0);
+ 	atomic_inc(&urb->dev->urbnum);
+ 	usbmon_urb_submit(&hcd->self, urb);
+ 
+@@ -1550,6 +1597,7 @@
+ 	}
+ 
+ 	if (unlikely(status)) {
++		napi_urb_event(urb, 's', status);
+ 		usbmon_urb_submit_error(&hcd->self, urb, status);
+ 		urb->hcpriv = NULL;
+ 		INIT_LIST_HEAD(&urb->urb_list);
+@@ -1652,6 +1700,9 @@
+ 
+ 	/* pass ownership to the completion handler */
+ 	urb->status = status;
++	napi_urb_event(urb, 'C', status);
++	if (unlikely(kref_read(&urb->kref) == 0))
++		napi_urb_report(urb, "completion of URB with zero refcount");
+ 	/*
+ 	 * This function can be called in task context inside another remote
+ 	 * coverage collection section, but kcov doesn't support that kind of
+@@ -1737,6 +1788,10 @@
+ 	struct giveback_urb_bh *bh;
+ 	bool running;
+ 
++	if (unlikely(atomic_read(&urb->use_count) <= 0 || kref_read(&urb->kref) == 0))
++		napi_urb_report(urb, "giveback of URB not in flight");
++	napi_urb_event(urb, 'G', status);
++
+ 	/* pass status to BH via unlinked */
+ 	if (likely(!urb->unlinked))
+ 		urb->unlinked = status;
+--- a/drivers/usb/core/urb.c
++++ b/drivers/usb/core/urb.c
+@@ -17,10 +17,18 @@
+ #define to_urb(d) container_of(d, struct urb, kref)
+ 
+ 
++void napi_urb_report(struct urb *urb, const char *why);	/* hcd.c, napi-dwc2 debug */
++
+ static void urb_destroy(struct kref *kref)
+ {
+ 	struct urb *urb = to_urb(kref);
+ 
++	/* napi-dwc2 debug: the HCD still owns this URB. Report who frees it and leak it. */
++	if (unlikely(atomic_read(&urb->use_count) > 0)) {
++		napi_urb_report(urb, "URB freed while in flight (leaked)");
++		return;
++	}
++
+ 	if (urb->transfer_flags & URB_FREE_BUFFER)
+ 		kfree(urb->transfer_buffer);
+ 

@@ -40,3 +40,10 @@ function mainline_kernel_decide_version__900_defaults() {
 	declare -g KERNELBRANCH="branch:linux-${KERNEL_MAJOR_MINOR}.y" # default to stable branch
 	display_alert "mainline-kernel: default to branch / rolling stable version" "Using KERNELBRANCH='${KERNELBRANCH}' for KERNEL_MAJOR_MINOR='${KERNEL_MAJOR_MINOR}'" "info"
 }
+
+# napi-dwc2: pin 6.18 to v6.18.55. 6.18.57 changed the iommu attach_dev() signature and
+# the vsi-iommu patch no longer builds. v6.18.55 is the kernel of the current NAPI-C images.
+function mainline_kernel_decide_version__600_napi_dwc2_pin_6_18() {
+	[[ "${KERNEL_MAJOR_MINOR}" == "6.18" ]] && declare -g KERNELBRANCH="tag:v6.18.55"
+	return 0
+}

@@ -1,0 +1,8 @@
+# Stand .99: fixed MAC. stmmac on NAPI-C has no MAC in the device tree and picks a random one.
+[Match]
+Path=platform-ff4e0000.ethernet
+
+[Link]
+MACAddress=6a:46:7a:46:7c:c4
+NamePolicy=keep kernel database onboard slot path
+MACAddressPolicy=none
