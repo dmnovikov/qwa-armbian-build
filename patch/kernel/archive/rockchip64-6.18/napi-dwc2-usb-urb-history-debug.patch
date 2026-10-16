@@ -1,21 +1,26 @@
 From: Dmitry Novikov <dmnovikov.uz@gmail.com>
-Subject: [PATCH] usb: core: napi-dwc2 debug: keep URB submit/giveback history
+Subject: [PATCH] usb: napi-dwc2 debug: URB history, double giveback and write fifo checks
 
 NAPI-C with FT4232H on dwc2 hits "refcount_t: addition on 0; use-after-free"
 in usb_get_urb() from usb_serial_generic_read_bulk_callback() after 1-10 h
-of load (6.6, 6.18, 7.3-rc7). The trace shows the victim, not the culprit.
+of load (6.6, 6.18, 7.3-rc7). With the v1 debug patch the write fifo of one
+port broke instead (out > in): the port sends garbage forever.
 
-Keep the last 6 submit/giveback events of every URB with the caller stack.
-Print the history when:
-- an URB is freed while in flight (the URB is leaked, not freed);
-- an URB is given back while not in flight;
-- an URB is submitted or completed with a zero refcount.
+usbcore:
+- keep the last 6 submit/giveback events of every URB with the caller stack;
+- flag an URB in flight from submit to giveback, report a second giveback
+  or a submit of an URB in flight;
+- report an URB freed while in flight (the URB is leaked, not freed);
+- report submit or completion with a zero refcount.
+usbserial generic:
+- report a broken write fifo (out > in) with a dump of the port, then reset it;
+- report a write completion with negative tx_bytes or an URB already free.
 
 Debug only. Not for production images.
 ---
 --- a/include/linux/usb.h
 +++ b/include/linux/usb.h
-@@ -1665,6 +1665,21 @@
+@@ -1665,6 +1665,22 @@
  	int error_count;		/* (return) number of ISO errors */
  	void *context;			/* (in) context for completion */
  	usb_complete_t complete;	/* (in) completion routine */
@@ -34,12 +39,13 @@ Debug only. Not for production images.
 +	} napi_hist[NAPI_URB_HIST];
 +	unsigned int napi_hist_idx;
 +	atomic_t napi_reported;
++	atomic_t napi_inflight;		/* 1 from submit to giveback */
  	struct usb_iso_packet_descriptor iso_frame_desc[];
  					/* (in) ISO ONLY */
  };
 --- a/drivers/usb/core/hcd.c
 +++ b/drivers/usb/core/hcd.c
-@@ -41,6 +41,50 @@
+@@ -41,6 +41,52 @@
  #include "usb.h"
  #include "phy.h"
  
@@ -62,6 +68,8 @@ Debug only. Not for production images.
 +	e->cpu = raw_smp_processor_id();
 +	e->nr = stack_trace_save(e->stack, NAPI_URB_STACK, 2);
 +}
++
++void napi_urb_report(struct urb *urb, const char *why);	/* also used by urb.c */
 +
 +void napi_urb_report(struct urb *urb, const char *why)
 +{
@@ -90,7 +98,7 @@ Debug only. Not for production images.
  
  /*-------------------------------------------------------------------------*/
  
-@@ -1525,8 +1569,11 @@
+@@ -1525,8 +1571,13 @@
  	 * (which will control it).  HCD guarantees that it either returns
  	 * an error or calls giveback(), but not both.
  	 */
@@ -99,18 +107,21 @@ Debug only. Not for production images.
  	usb_get_urb(urb);
  	atomic_inc(&urb->use_count);
 +	napi_urb_event(urb, 'S', 0);
++	if (unlikely(atomic_xchg(&urb->napi_inflight, 1)))
++		napi_urb_report(urb, "submit of URB already in flight");
  	atomic_inc(&urb->dev->urbnum);
  	usbmon_urb_submit(&hcd->self, urb);
  
-@@ -1550,6 +1597,7 @@
+@@ -1550,6 +1601,8 @@
  	}
  
  	if (unlikely(status)) {
 +		napi_urb_event(urb, 's', status);
++		atomic_set(&urb->napi_inflight, 0);
  		usbmon_urb_submit_error(&hcd->self, urb, status);
  		urb->hcpriv = NULL;
  		INIT_LIST_HEAD(&urb->urb_list);
-@@ -1652,6 +1700,9 @@
+@@ -1652,6 +1705,9 @@
  
  	/* pass ownership to the completion handler */
  	urb->status = status;
@@ -120,12 +131,14 @@ Debug only. Not for production images.
  	/*
  	 * This function can be called in task context inside another remote
  	 * coverage collection section, but kcov doesn't support that kind of
-@@ -1737,6 +1788,10 @@
+@@ -1737,6 +1793,12 @@
  	struct giveback_urb_bh *bh;
  	bool running;
  
-+	if (unlikely(atomic_read(&urb->use_count) <= 0 || kref_read(&urb->kref) == 0))
-+		napi_urb_report(urb, "giveback of URB not in flight");
++	if (unlikely(!atomic_xchg(&urb->napi_inflight, 0)))
++		napi_urb_report(urb, "giveback of URB not in flight (double giveback?)");
++	else if (unlikely(atomic_read(&urb->use_count) <= 0 || kref_read(&urb->kref) == 0))
++		napi_urb_report(urb, "giveback of URB with zero use_count or refcount");
 +	napi_urb_event(urb, 'G', status);
 +
  	/* pass status to BH via unlinked */
@@ -151,4 +164,69 @@ Debug only. Not for production images.
 +
  	if (urb->transfer_flags & URB_FREE_BUFFER)
  		kfree(urb->transfer_buffer);
+ 
+--- a/drivers/usb/serial/generic.c
++++ b/drivers/usb/serial/generic.c
+@@ -19,6 +19,7 @@
+ #include <linux/usb/serial.h>
+ #include <linux/uaccess.h>
+ #include <linux/kfifo.h>
++#include <linux/printk.h>
+ #include <linux/serial.h>
+ 
+ #ifdef CONFIG_USB_SERIAL_GENERIC
+@@ -150,6 +151,29 @@
+  *
+  * Return: Zero on success or if busy, otherwise a negative errno value.
+  */
++/*
++ * napi-dwc2 debug: the write fifo of an FT4232H port was found with out > in (kfifo_len ~4 GB),
++ * the port then sends garbage forever. Report the port memory and the stack, then repair.
++ * Caller holds port->lock.
++ */
++static atomic_t napi_fifo_reports = ATOMIC_INIT(0);
++
++static void napi_fifo_check(struct usb_serial_port *port, const char *where)
++{
++	struct __kfifo *f = &port->write_fifo.kfifo;
++
++	if (likely(f->in - f->out <= f->mask + 1))
++		return;
++	if (atomic_inc_return(&napi_fifo_reports) <= 5) {
++		pr_err("napi-dwc2: %s %s: write_fifo broken: in %u out %u mask %u data %px tx_bytes %d\n",
++		       dev_name(&port->dev), where, f->in, f->out, f->mask, f->data, port->tx_bytes);
++		print_hex_dump(KERN_ERR, "napi-dwc2 port: ", DUMP_PREFIX_OFFSET, 32, 4,
++			       port, sizeof(*port), false);
++		dump_stack();
++	}
++	kfifo_reset_out(&port->write_fifo);
++}
++
+ int usb_serial_generic_write_start(struct usb_serial_port *port,
+ 							gfp_t mem_flags)
+ {
+@@ -162,6 +186,7 @@
+ 		return 0;
+ retry:
+ 	spin_lock_irqsave(&port->lock, flags);
++	napi_fifo_check(port, "write_start");
+ 	if (!port->write_urbs_free || !kfifo_len(&port->write_fifo)) {
+ 		clear_bit_unlock(USB_SERIAL_WRITE_BUSY, &port->flags);
+ 		spin_unlock_irqrestore(&port->lock, flags);
+@@ -443,6 +468,16 @@
+ 	}
+ 	spin_lock_irqsave(&port->lock, flags);
+ 	port->tx_bytes -= urb->transfer_buffer_length;
++	if (unlikely(port->tx_bytes < 0 || i >= ARRAY_SIZE(port->write_urbs) ||
++		     test_bit(i, &port->write_urbs_free)) &&
++	    atomic_inc_return(&napi_fifo_reports) <= 5) {
++		pr_err("napi-dwc2: %s write callback: urb %px index %d already free %d tx_bytes %d len %u status %d\n",
++		       dev_name(&port->dev), urb, i,
++		       i < ARRAY_SIZE(port->write_urbs) ? test_bit(i, &port->write_urbs_free) : -1,
++		       port->tx_bytes, urb->transfer_buffer_length, urb->status);
++		dump_stack();
++	}
++	napi_fifo_check(port, "write_callback");
+ 	set_bit(i, &port->write_urbs_free);
+ 	spin_unlock_irqrestore(&port->lock, flags);
  
