@@ -1,5 +1,30 @@
 # SPDX-License-Identifier: GPL-2.0
 dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
+	napi-rk3308-i2c0-ds1307.dtbo \
+	napi-rk3308-i2c0.dtbo \
+	napi-rk3308-i2c1-at24.dtbo \
+	napi-rk3308-i2c1-ds1307.dtbo \
+	napi-rk3308-i2c1-ds1338.dtbo \
+	napi-rk3308-i2c1-ds3231.dtbo \
+	napi-rk3308-i2c1.dtbo \
+	napi-rk3308-i2c3-m0.dtbo \
+	napi-rk3308-i2c3-m1.dtbo \
+	napi-rk3308-i2c3.dtbo \
+	napi-rk3308-napi-switch-sfp-1000basex.dtbo \
+	napi-rk3308-spi1-spidev.dtbo \
+	napi-rk3308-spi1-w5500.dtbo \
+	napi-rk3308-spi2-spidev.dtbo \
+	napi-rk3308-spi2-w5500.dtbo \
+	napi-rk3308-uart0.dtbo \
+	napi-rk3308-uart1.dtbo \
+	napi-rk3308-uart2-m0.dtbo \
+	napi-rk3308-uart2-m1.dtbo \
+	napi-rk3308-uart3-m0.dtbo \
+	napi-rk3308-uart3-m1.dtbo \
+	napi-rk3308-uart4.dtbo \
+	napi-rk3308-usb-pcie-modem.dtbo \
+	napi-rk3308-usb20-host.dtbo \
+	napi-rk3568-napi2-lvds.dtbo \
 	hinlink-h88k-240x135-lcd.dtbo \
 	rk35xx-radxa-zero-3w-ext-ant.dtbo \
 	rk3308-uart1.dtbo rk3308-uart2.dtbo rk3308-uart3.dtbo \
@@ -36,10 +61,12 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rockchip-rk3328-spi-spidev.dtbo \
 	rockchip-rk3328-uart1.dtbo \
 	rockchip-rk3399-dwc3-0-host.dtbo \
+	rockchip-rk3399-helios64-cpu-stability.dtbo \
 	rockchip-rk3399-i2c7.dtbo \
 	rockchip-rk3399-i2c8.dtbo \
 	rockchip-rk3399-opp-2ghz.dtbo \
 	rockchip-rk3399-pcie-gen2.dtbo \
+	rockchip-rk3399-rock-pi-4-spdif.dtbo \
 	rockchip-rk3399-spi-jedec-nor.dtbo \
 	rockchip-rk3399-spi-spidev.dtbo \
 	rockchip-rk3399-uart4.dtbo \
@@ -47,6 +74,7 @@ dtbo-$(CONFIG_ARCH_ROCKCHIP) += \
 	rk3562-kickpi-k3b-demo-dsi-panel.dtbo \
 	rockchip-rk3566-sata2.dtbo \
 	rockchip-rk3566-i2c2-m1.dtbo \
+	rockchip-rk3566-eltay-rm66-pocketterm35-touch-5d.dtbo \
 	rockchip-rk3566-i2c3-m0.dtbo \
 	rockchip-rk3566-i2c4-m0.dtbo \
 	rockchip-rk3566-pwm7.dtbo \
